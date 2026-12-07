@@ -4,190 +4,189 @@ import math
 import random
 import re
 import time
-from datetime import date
+from datetime import datetime
 
 from jobspy.model import (
     Compensation,
     CompensationInterval,
     Country,
-    DescriptionFormat,
     JobPost,
-    JobResponse,
     JobType,
     Location,
     Scraper,
     ScraperInput,
-    Site,
 )
 from jobspy.naukri.constant import (
     headers,
+    india_time,
+    internship_params,
     job_page_headers,
+    job_type_labels,
     jobs_per_page,
     search_params,
 )
+from jobspy.naukri.model import Job, JobDetails, JobSearch, Row, Salary, Shared
 from jobspy.naukri.util import generate_nkparam
 from jobspy.util import (
-    create_logger,
+    TLSRotating,
+    check_status,
     create_session,
-    extract_emails_from_text,
-    get_enum_from_job_type,
-    markdown_converter,
+    description_fields,
     plain_converter,
+    too_old,
+    utc_date,
 )
-
-log = create_logger("Naukri")
 
 
 class Naukri(Scraper):
     base_url = "https://www.naukri.com"
     search_url = f"{base_url}/jobapi/v3/search"
     job_page_url = f"{base_url}/jobapi/v4/job"
-    delay = 3
-    band_delay = 4
-    timeout = 10
+    delay = (3, 7)
 
-    def __init__(
-        self,
-        proxies: list[str] | str | None = None,
-        ca_cert: str | None = None,
-        user_agent: str | None = None,
-    ):
-        super().__init__(Site.NAUKRI, proxies=proxies, ca_cert=ca_cert)
-        self.scraper_input = None
-        self.session = None
-
-    def scrape(self, scraper_input: ScraperInput) -> JobResponse:
+    def scrape(self, scraper_input: ScraperInput) -> list[JobPost]:
         self.scraper_input = scraper_input
-        self.session = create_session(proxies=self.proxies, ca_cert=self.ca_cert)
+        self.session = create_session(TLSRotating(scraper_input.proxies), scraper_input)
         params = self._search_params()
         job_list: list[JobPost] = []
+        seen: set[object] = set()
         first_page = page = scraper_input.offset // jobs_per_page + 1
         skip = scraper_input.offset % jobs_per_page
 
         while len(job_list) < scraper_input.results_wanted:
             if page > first_page:
-                time.sleep(random.uniform(self.delay, self.delay + self.band_delay))
-            log.info(f"search page: {page}")
+                time.sleep(random.uniform(*self.delay))
+            self.log.info(f"search page: {page}")
             try:
                 response = self.session.get(
                     self.search_url,
                     params=params | {"pageNo": page},
                     headers=headers | {"nkparam": generate_nkparam("srp")},
-                    timeout=self.timeout,
                 )
                 if response.status_code == 400 and page > 1:
                     break  # past the last page
                 if response.status_code == 406:
-                    log.error(
-                        "Naukri rejected the request token (406); the public key in "
-                        "jobspy/naukri/constant.py may be out of date"
+                    self.fail(
+                        "response status code 406 (recaptcha required): "
+                        "the address is rate limited, or the request token was "
+                        "rejected (the public key in jobspy/naukri/constant.py "
+                        "may be out of date)"
                     )
                     break
-                if response.status_code != 200:
-                    log.error(f"Naukri response status code {response.status_code}")
-                    break
-                result = response.json()
-                jobs = result.get("jobDetails") or []
-                last_page = math.ceil(result["noOfJobs"] / jobs_per_page)
+                check_status(response)
+                result = JobSearch.model_validate(response.json())
+                jobs = result.jobDetails or []
+                last_page = math.ceil(result.noOfJobs / jobs_per_page)
+                new_jobs = [job for job in jobs if job.get("jobId") not in seen]
+                seen.update(job.get("jobId") for job in jobs)
             except Exception as e:
-                log.error(f"Naukri: {e}")
+                self.fail(str(e))
                 break
 
-            for job in jobs[skip if page == first_page else 0 :]:
+            fresh = False
+            for job in new_jobs[skip if page == first_page else 0 :]:
                 try:
+                    posted = Row.model_validate(job).createdDate / 1000
+                    if too_old(posted, scraper_input.hours_old):
+                        continue
+                    fresh = True
                     job_post = self._process_job(job)
                 except Exception as e:
-                    log.warning(f"skipping job: {e}")
+                    self.log.warning(f"skipping job: {e}")
                     continue
                 if job_post:
                     job_list.append(job_post)
                     if len(job_list) >= scraper_input.results_wanted:
                         break
 
-            if not jobs or page >= last_page:
+            if not fresh or page >= last_page:
                 break
             page += 1
 
-        return JobResponse(jobs=job_list)
+        return job_list
 
-    def _search_params(self) -> dict:
-        keyword = self.scraper_input.search_term or ""
-        if self.scraper_input.job_type == JobType.INTERNSHIP:
-            # Naukri has no job type filter
-            keyword = f"{keyword} internship".strip()
-        params = search_params | {"keyword": keyword}
+    def _search_params(self) -> dict[str, str | int]:
+        params = search_params | {"keyword": self.scraper_input.search_term or ""}
+        job_type = self.scraper_input.job_type
+        if job_type == JobType.INTERNSHIP:
+            params |= internship_params
+        elif job_type:
+            self.warn(f"job_type {job_type.value} isn't supported, ignoring it")
         if self.scraper_input.location:
             params["location"] = self.scraper_input.location
         if hours_old := self.scraper_input.hours_old:
-            # jobAge=N covers today plus N earlier days
-            params["jobAge"] = math.ceil(hours_old / 24)
+            params |= {"jobAge": math.ceil(hours_old / 24), "sort": "f"}
         if self.scraper_input.is_remote:
             params["wfhType"] = 2
         return params
 
-    def _process_job(self, job: dict) -> JobPost | None:
-        posted = job["createdDate"] / 1000  # 0 for internships
-        hours_old = self.scraper_input.hours_old
-        if hours_old and posted and posted < time.time() - hours_old * 3600:
-            return None
-        if self.scraper_input.easy_apply and job["companyApplyJob"]:
-            return None
-        internships = self.scraper_input.job_type == JobType.INTERNSHIP
-        if internships and job.get("jobType") != "internship":
+    def _process_job(self, raw: dict[str, object]) -> JobPost | None:
+        job = Job.model_validate(raw)
+        if self.scraper_input.easy_apply and job.companyApplyJob:
             return None
 
-        job_id = job["jobId"]
-        details = {
-            "job_type": self._parse_job_type(job.get("jobType")),
-            "vacancy_count": job.get("vacancy"),
-        }
+        job_id = job.jobId
+        posted = job.createdDate / 1000
+        details = self._shared_fields(job)
         if self.scraper_input.fetch_description:
-            details |= self._fetch_details(job_id)
+            posted, page = self._fetch_details(job_id) or (posted, {})
+            if too_old(posted, self.scraper_input.hours_old):
+                return None
+            details |= {name: value for name, value in page.items() if value}
 
-        labels = {label["type"]: label["label"] for label in job["placeholders"]}
+        labels = {label.type: label.label for label in job.placeholders}
         # e.g. "Hybrid - Pune, Bengaluru", "Remote", "India"
         work_mode, _, city = labels["location"].rpartition(" - ")
         if city == "Remote":
             work_mode = "Remote"
-        if city in ("Remote", "India"):
-            city = None
-        rating = job.get("ambitionBoxData") or {}
 
         return JobPost(
             id=f"nk-{job_id}",
-            title=job["title"],
-            company_name=job["companyName"],
-            company_url=f"{self.base_url}/{job['staticUrl']}",
-            location=Location(city=city, country=Country.INDIA),
-            job_url=self.base_url + job["jdURL"],
-            date_posted=date.fromtimestamp(posted) if posted else None,
+            title=job.title,
+            company=job.companyName,
+            company_url=f"{self.base_url}/{job.staticUrl}" if job.staticUrl else None,
+            location=Location(
+                city=None if city in ("Remote", "India") else city,
+                country=Country.INDIA,
+            ),
+            job_url=self.base_url + job.jdURL,
+            date_posted=utc_date(posted),
             is_remote=work_mode == "Remote",
             work_from_home_type=work_mode or "Work from office",
-            compensation=self._parse_salary(job["salaryDetail"], labels["salary"]),
-            company_logo=job["logoPathV3"],
-            skills=(
-                job["tagsAndSkills"].split(",") if job.get("tagsAndSkills") else None
-            ),
-            experience_range=job.get("experienceText"),
-            company_rating=rating.get("AggregateRating"),
-            company_reviews_count=rating.get("ReviewsCount"),
-            emails=extract_emails_from_text(details.get("description")),
-            **details,
-        )
+            **self._parse_salary(job.salaryDetail, labels["salary"]).model_dump(),
+            company_logo=job.logoPathV3,
+            skills=job.tagsAndSkills.split(",") if job.tagsAndSkills else None,
+            experience_range=job.experienceText,
+            company_rating=job.AggregateRating,
+            company_reviews_count=job.ReviewsCount,
+        ).model_copy(update=details)
 
     @staticmethod
-    def _parse_job_type(text: str | None) -> list[JobType] | None:
-        job_type = get_enum_from_job_type(text or "")
-        return [job_type] if job_type else None
+    def _shared_fields(job: Shared) -> dict[str, object]:
+        """The fields a search row and a job page both carry."""
+        if job.jobType == "internship":
+            job_type = [JobType.INTERNSHIP]
+        elif job.employmentType is None:
+            raise ValueError("no employment type")
+        else:
+            parts = job.employmentType.split(", ")
+            job_type = [
+                job_type_labels[part] for part in parts if part in job_type_labels
+            ]
+        return {
+            "job_type": job_type or None,
+            "vacancy_count": job.vacancy or None,
+            "job_url_direct": job.applyRedirectUrl or None,
+        }
 
     @staticmethod
-    def _parse_salary(salary: dict, label: str) -> Compensation | None:
-        if not salary["hideSalary"]:
+    def _parse_salary(salary: Salary, label: str) -> Compensation:
+        if not salary.hideSalary:
             return Compensation(
                 interval=CompensationInterval.YEARLY,
-                min_amount=salary["minimumSalary"],
-                max_amount=salary["maximumSalary"],
-                currency=salary["currency"],
+                min_amount=salary.minimumSalary,
+                max_amount=salary.maximumSalary,
+                currency=salary.currency,
             )
         if stipend := re.fullmatch(r"([\d,]+)/month", label):
             amount = float(stipend[1].replace(",", ""))
@@ -197,32 +196,30 @@ class Naukri(Scraper):
                 max_amount=amount,
                 currency="INR",
             )
-        return None
+        return Compensation()
 
-    def _fetch_details(self, job_id: str) -> dict:
+    def _fetch_details(self, job_id: str) -> tuple[float, dict[str, object]] | None:
         try:
             response = self.session.get(
                 f"{self.job_page_url}/{job_id}",
                 headers=job_page_headers | {"nkparam": generate_nkparam(job_id)},
-                timeout=self.timeout,
             )
-            job = response.json()["jobDetails"]
-        except Exception:
-            return {}
-
-        description = job.get("description")
-        if self.scraper_input.description_format == DescriptionFormat.MARKDOWN:
-            description = markdown_converter(description)
-        elif self.scraper_input.description_format == DescriptionFormat.PLAIN:
-            description = plain_converter(description)
-        company = job.get("companyDetail") or {}
-        return {
-            "description": description or None,
-            "job_type": self._parse_job_type(job.get("jobType")),
-            "vacancy_count": job.get("vacancy"),
-            "job_url_direct": job.get("applyRedirectUrl") or None,
-            "company_industry": job.get("industry") or None,
-            "job_function": job.get("functionalArea") or None,
-            "company_description": plain_converter(company.get("details")) or None,
-            "company_addresses": company.get("address") or None,
-        }
+            if response.status_code == 406:
+                raise ValueError("response status code 406: rate limited")
+            check_status(response)
+            job = JobDetails.model_validate(response.json()["jobDetails"])
+            posted = datetime.strptime(job.createdDate, "%Y-%m-%d %H:%M:%S")
+            fields = description_fields(
+                job.description, self.scraper_input.description_format
+            )
+            details = self._shared_fields(job) | {
+                **fields,
+                "company_industry": job.industry,
+                "job_function": job.functionalArea,
+                "company_description": plain_converter(job.details),
+                "company_addresses": job.address or None,
+            }
+            return posted.replace(tzinfo=india_time).timestamp(), details
+        except Exception as e:
+            self.log.warning(f"job {job_id}: {e}")
+            return None
