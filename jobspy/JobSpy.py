@@ -7,11 +7,11 @@ COLUMNS = ["site", "job_url", "title", "company", "location", "date_posted"]
 class JobSearcher:
     def __init__(
         self,
-        roles: list[str],
+        roles: str,
+        location: str,
+        country: str,
         levels: list[str] | None = None,
         modes: list[str] | None = None,
-        location: str = "Mexico",
-        country: str = "Mexico",
     ) -> None:
         if not roles:
             raise ValueError("You must provide at least one role to search for.")
