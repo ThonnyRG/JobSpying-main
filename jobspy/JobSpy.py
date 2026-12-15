@@ -7,16 +7,16 @@ COLUMNS = ["site", "job_url", "title", "company", "location", "date_posted"]
 class JobSearcher:
     def __init__(
         self,
-        roles: str,
+        search_term: str,
         location: str,
         country: str,
         levels: list[str] | None = None,
         modes: list[str] | None = None,
     ) -> None:
-        if not roles:
+        if not search_term:
             raise ValueError("You must provide at least one role to search for.")
 
-        self.roles = roles
+        self.search_term = search_term
         self.levels = levels or []
         self.modes = modes or []
         self.location = location
@@ -24,7 +24,7 @@ class JobSearcher:
 
     def _build_search_term(self) -> str:
         """Combine each group with OR; the groups are combined with AND."""
-        groups = [self.roles, self.levels, self.modes]
+        groups = [self.search_term, self.levels, self.modes]
         return " ".join(
             "(" + " OR ".join(f'"{tag}"' for tag in group) + ")"
             for group in groups
@@ -33,7 +33,7 @@ class JobSearcher:
 
     def _build_google_term(self) -> str:
         """Google works better with a simple phrase."""
-        words = [group[0] for group in (self.roles, self.levels, self.modes) if group]
+        words = [group[0] for group in (self.search_term, self.levels, self.modes) if group]
         return f"{' '.join(words)} in {self.location} from yesterday"
 
     def get_job_vacancies(self) -> pd.DataFrame:
