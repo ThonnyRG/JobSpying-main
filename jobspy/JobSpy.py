@@ -1,9 +1,10 @@
 import pandas as pd
 from jobspy import scrape_jobs
+from rich.console import Console
 
 COLUMNS = ["site", "job_url", "title", "company", "location", "date_posted"]
 
-
+console = Console()
 class JobSearcher:
     def __init__(
         self,
