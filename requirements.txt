@@ -1,0 +1,28 @@
+# Interfaz y configuración
+rich==15.0.0
+python-dotenv==1.2.4
+
+# Búsqueda y extracción de vacantes
+python-jobspy==1.1.82
+playwright==1.63.0
+beautifulsoup4==4.15.0
+markdownify==1.2.3
+requests==2.34.2
+pandas==3.0.6
+
+# Modelos de IA (deja los que uses)
+ollama==0.6.3
+openai==3.29.0
+laya==0.4.8
+
+# Lectura y creación de documentos
+pypdf==6.19.0
+python-docx==1.2.0
+extract-msg==0.56.1   # solo si lees correos .msg de Outlook
+
+# Generación de PDF (probablemente solo necesitas una)
+weasyprint==70.0
+# reportlab==5.0.1
+# fpdf2==2.8.9
+# pdfkit==1.0.0
+# typst==0.15.0
